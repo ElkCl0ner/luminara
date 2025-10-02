@@ -1,0 +1,344 @@
+Skip to content
+You said:
+in "fix your timestep" game loop, is there any point handling physics simulation, userinput and rendering on separate threads when each of these needs to be run one after the other has completed anyway?
+ChatGPT said:
+
+Great question — and you're absolutely on the right track in your thinking. Let's unpack it clearly.
+🕹️ "Fix Your Timestep" Game Loop: Quick Recap
+
+The Fix Your Timestep pattern (famously described by Glenn Fiedler here
+
+) involves:
+
+    Fixed-rate physics updates (e.g., 60 Hz)
+
+    Variable-rate rendering
+
+    Optional interpolation to smooth visuals between physics steps
+
+Typical loop (pseudo-code):
+
+while (gameRunning) {
+    float frameStart = getTime();
+    float deltaTime = frameStart - previousFrameTime;
+    previousFrameTime = frameStart;
+
+    accumulator += deltaTime;
+
+    processInput(); // ← usually once per frame
+
+    while (accumulator >= fixedDeltaTime) {
+        updatePhysics(fixedDeltaTime); // ← fixed rate
+        accumulator -= fixedDeltaTime;
+    }
+
+    render(interpolate(accumulator / fixedDeltaTime));
+}
+
+🧵 So, Should You Use Separate Threads?
+
+You asked whether there's any point running physics, input, and rendering on separate threads when they need to be run sequentially anyway.
+✅ Short Answer:
+
+No, not really — at least not in the basic "fix your timestep" implementation.
+Those parts of the game loop are inherently dependent on one another per frame, so splitting them into separate threads does not yield parallelism unless you restructure how they interact.
+🔍 Why?
+
+Let’s break down the dependencies:
+Component	Depends on...	Can run in parallel?
+processInput	Nothing (can run early)	Sometimes
+updatePhysics	Input + must be sequential for fixed steps	❌ No
+render	Needs latest state from physics	❌ No (unless interpolated state is precomputed)
+
+So, while input handling might be parallelizable or moved to a separate thread (e.g., polling in the background), physics and rendering must be tightly synchronized to maintain deterministic updates and visual correctness.
+🧠 When Threads Can Help
+
+Here’s when multithreading makes sense in this context:
+1. Offload Input Gathering or Decoding
+
+You can have a thread constantly listening for input events and buffering them — this avoids stalling the main loop due to OS-level input polling.
+2. Multithreaded Physics
+
+Some engines or custom setups parallelize physics internally (e.g., divide world into regions, use worker threads). But from the main loop's point of view, it's still a blocking call to updatePhysics().
+3. Render Preparation
+
+You can prepare rendering data (e.g., command buffers) on another thread, as long as it's based on a snapshot of the game state. But the final GPU submission must be synchronized.
+4. Asset Streaming, Loading
+
+Background threads are ideal for streaming assets, loading data, decompressing textures/audio, etc.
+5. Job Systems
+
+You can spin off mini-jobs (e.g., AI thinking, particle system updates) during the frame — many modern engines use this model (e.g., Unity’s Job System, Unreal's task graph).
+✅ Summary
+
+    Is there any point handling physics, input, and rendering on separate threads in a basic "fix your timestep" loop?
+
+No — not unless you restructure your architecture to support concurrency. In the simple pattern, they are dependent and run sequentially per frame.
+
+However, other parts of the engine or even sub-tasks within those systems can benefit from multithreading — you just need to isolate them carefully.
+
+Want a sketch of a multithreaded architecture built around the fixed timestep model?
+You said:
+glfwPollEvents is non blocking, right?
+if i only call it once every 60Hz but many events occured within a single tick, does poll events add them up into 1 event to be handled or do they get queued and i will get one event at a time each time i call poll events?
+ChatGPT said:
+
+Yes, glfwPollEvents() is non-blocking, and your understanding is mostly on point — let’s break it down clearly:
+✅ What glfwPollEvents() Actually Does
+
+    It processes all pending OS window/input events (e.g. key presses, mouse movement, window resize) that have occurred since the last time it was called.
+
+    It's non-blocking, so it returns immediately after it's done processing the event queue.
+
+    It does not return events directly — instead, it invokes your registered callbacks (e.g. glfwSetKeyCallback()).
+
+🧠 What Happens If You Call It at 60 Hz (Once Every ~16ms)
+
+    GLFW uses the underlying OS event queue, and accumulates all events that happen between calls to glfwPollEvents().
+
+    When you call glfwPollEvents(), it will process all accumulated events, in the order they were received.
+
+    Each event is not collapsed or combined — e.g., if 5 key presses occurred, your key callback is called 5 times.
+
+So to answer directly:
+
+    If I only call it once every 60 Hz but many events occurred within a single tick, does glfwPollEvents add them up into 1 event or queue them?
+
+🟢 They get queued and your callbacks are called once per event, in order — nothing is merged or skipped (unless the OS drops events, which can happen under extreme load, but GLFW itself does not collapse events).
+🧪 Example
+
+Let’s say you press and release a key very quickly between frames. When you call glfwPollEvents() at the next tick, you might get:
+
+    GLFW_PRESS event
+
+    GLFW_RELEASE event
+
+Each will call your key callback exactly once, in sequence.
+🔄 Alternative: glfwWaitEvents()
+
+Just for context:
+
+    glfwWaitEvents() is blocking — it waits until an event occurs.
+
+    Useful if you're making an app that doesn't need to render constantly (e.g., UI or editor), as it saves CPU.
+
+    There's also glfwWaitEventsTimeout() to block for a limited time.
+
+🧵 Bonus: Should You Poll at 60 Hz?
+
+You can, but be aware:
+
+    Input latency increases if you poll less frequently (e.g., 60 Hz = up to 16.67 ms of delay).
+
+    Most games poll at every frame, even if running > 60 FPS.
+
+    For best responsiveness, it's ideal to call glfwPollEvents() as often as you render, or even in its own thread if you're decoupling input from rendering (advanced).
+
+✅ Summary
+
+    ✅ glfwPollEvents() is non-blocking.
+
+    ✅ It processes all queued events since last call — they are not merged.
+
+    ✅ Each event triggers your callback exactly once.
+
+    🟡 Polling less often increases input latency but doesn't lose events under normal conditions.
+
+Let me know if you want an example loop that separates polling/input from update/render logic.
+You said:
+panning the camera should definitely happen onInput but moving the player character should probably only happen onPhysicsUpdate, right? so my onPhysicsUpdate callback would need to have access to the current state of inputs? like which keys are currently being pressed and such?
+ChatGPT said:
+
+Yes — you're thinking about this exactly right. Here's how it breaks down:
+✅ Core Idea
+
+    Camera panning: Often happens in response to raw input events, e.g. mouse movement, scroll wheel, or drag — so you can handle this in the input callback or the render frame, depending on how smooth/responsive you want it.
+
+    Player movement / game logic: Should happen inside the physics update step, not input callbacks. This ensures:
+
+        Deterministic and consistent simulation.
+
+        Frame-rate independence (since physics updates at a fixed rate).
+
+        Predictable replay and multiplayer behavior.
+
+🔁 So Yes: Physics Needs the Input State
+
+That means your onPhysicsUpdate() (or your fixed timestep update function) needs access to the current input state, e.g.:
+
+    Which keys are held down (e.g. W, A, S, D)
+
+    Mouse buttons pressed
+
+    Gamepad axes/buttons
+
+To do this, you maintain an input state structure, updated during the input callbacks, and read from during physics updates.
+🧠 Example Flow
+1. Input Handling (via GLFW callbacks)
+
+bool keyStates[GLFW_KEY_LAST] = { false };
+
+void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (key >= 0 && key < GLFW_KEY_LAST) {
+        keyStates[key] = (action != GLFW_RELEASE);
+    }
+}
+
+You register this with:
+
+glfwSetKeyCallback(window, keyCallback);
+
+Now, keyStates always reflects the current state of every key (pressed or not).
+2. Physics Update Step
+
+Your physics loop might run like this (simplified):
+
+void updatePhysics(float dt) {
+    if (keyStates[GLFW_KEY_W]) {
+        player.velocity.y = +playerSpeed;
+    }
+    if (keyStates[GLFW_KEY_S]) {
+        player.velocity.y = -playerSpeed;
+    }
+    // etc.
+
+    player.position += player.velocity * dt;
+}
+
+This ensures movement is frame-rate independent and deterministic.
+3. Camera Panning Example
+
+This might happen in a mouse callback:
+
+void cursorPositionCallback(GLFWwindow* window, double xpos, double ypos) {
+    if (mouseButtonDown) {
+        camera.offset += computeDragOffset(xpos, ypos);
+    }
+}
+
+Or in the main render loop using deltas between frames.
+🧩 Summary
+
+    ✅ Yes, movement logic should go in the physics update, not the input handler.
+
+    ✅ Therefore, physics updates need access to input state — not individual input events.
+
+    🔁 Maintain a global or shared input state structure that:
+
+        Is updated by input callbacks.
+
+        Is read by the physics/game logic step.
+
+    🧠 Think of input as querying "what is currently being held down?", not just "what was pressed this frame?"
+
+Let me know if you'd like a full input + physics update loop example, or help handling more complex input like key combos or edge-triggered events (e.g. jump on key press, not hold).
+You said:
+and keyStates should be a global variable i guess?
+and it would probably make sense to make it more detailed to differentiate keys just pressed vs pressed vs just released?
+ChatGPT said:
+
+You're spot-on again — yes, maintaining a more detailed input state (not just "pressed or not") is very useful, especially for responsive and precise input handling like jumps, toggles, or actions that only happen once per key press.
+
+Let’s break it down cleanly:
+✅ 1. Should keyStates Be a Global?
+
+Not necessarily global, but it does need to be accessible to both:
+
+    The input callbacks (to update it), and
+
+    The physics/game logic (to read from it)
+
+✅ Best Practice:
+
+Put it in a dedicated InputManager or InputState struct/class that you pass around or access via a singleton/service locator, depending on your engine architecture.
+🧠 2. More Detailed Key State — Yes!
+
+Instead of a simple bool pressed[], you want to track per-frame key transitions:
+State	Description
+Just Pressed	Key went from not pressed → pressed this frame
+Pressed	Key is currently being held down
+Just Released	Key went from pressed → not pressed this frame
+🧱 3. Suggested Struct
+
+enum class KeyState {
+    Up,
+    JustPressed,
+    Pressed,
+    JustReleased
+};
+
+KeyState keyStates[GLFW_KEY_LAST] = { KeyState::Up };
+
+🔁 4. Update Logic (Per Frame)
+
+In your input callback, you just record basic state (e.g. pressed or released).
+
+Then, in your update function (called once per frame), you update the KeyState values based on transitions.
+Example:
+
+bool rawKeyDown[GLFW_KEY_LAST] = { false };
+
+void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (key >= 0 && key < GLFW_KEY_LAST) {
+        rawKeyDown[key] = (action != GLFW_RELEASE);
+    }
+}
+
+void updateInputStates() {
+    for (int key = 0; key < GLFW_KEY_LAST; ++key) {
+        bool isDown = rawKeyDown[key];
+        KeyState& state = keyStates[key];
+
+        switch (state) {
+            case KeyState::Up:
+            case KeyState::JustReleased:
+                state = isDown ? KeyState::JustPressed : KeyState::Up;
+                break;
+            case KeyState::Pressed:
+            case KeyState::JustPressed:
+                state = isDown ? KeyState::Pressed : KeyState::JustReleased;
+                break;
+        }
+    }
+}
+
+Call updateInputStates() once per frame, before your physics update.
+✅ 5. Usage Example in Physics/Game Logic
+
+if (keyStates[GLFW_KEY_SPACE] == KeyState::JustPressed) {
+    player.jump();
+}
+
+if (keyStates[GLFW_KEY_W] == KeyState::Pressed) {
+    player.moveForward();
+}
+
+This allows you to distinguish between:
+
+    Holding a movement key → continuous movement
+
+    Pressing jump → jump happens once
+
+    Releasing a key → maybe stop charging an attack, etc.
+
+📦 Optional: Mouse Buttons, Gamepads
+
+You can apply the exact same structure for:
+
+    mouseButtonStates[GLFW_MOUSE_BUTTON_LAST]
+
+    Gamepad button states
+
+    Even axis thresholds (e.g., "left stick pushed left" just started)
+
+✅ Summary
+
+    ✔️ Yes, it’s best to have a more detailed input state than just "pressed".
+
+    ✔️ Don’t make it a true global — use an input manager or shared module.
+
+    ⚙️ Update key states once per frame from raw input booleans.
+
+    🎯 Use those key states to make clean, frame-accurate decisions in your game logic.
+
+Would you like me to sketch out a minimal but complete InputManager class or header to drop into your codebase?
